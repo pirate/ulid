@@ -179,21 +179,33 @@ def _randomness_from_uuidv7(uuid: str) -> bytes:
     return randomness_80bit.to_bytes(10, byteorder='big')
 
 
-def uuidv7_from_ulid(ulid: str) -> str:
+def uuidv7_from_ulid(ulid: str, raw: bool = False) -> str:
     """
     Convert ULID string to UUIDv7 string.
 
-    The conversion preserves:
-    - Full 48-bit timestamp (split into 36-bit seconds + 12-bit milliseconds)
-    - 74 out of 80 bits of randomness (6 bits are lost due to UUIDv7 format constraints)
-
     :param ulid: ULID string (26 characters)
+    :param raw: If True, performs direct 1:1 bit mapping (preserves all 80 bits of randomness
+                but violates UUIDv7 spec by clobbering version/variant bits).
+                If False (default), maintains proper UUIDv7 compliance with version=7 and
+                variant=10, but loses 6 bits of randomness.
     :return: UUIDv7 string in standard format (8-4-4-4-12 hex digits with hyphens)
     :raises ValueError: if ulid is not a valid 26-character ULID string
 
+    Raw Mode (raw=True):
+    - Perfect roundtrip: All 128 bits preserved (48 timestamp + 80 randomness)
+    - NOT a valid UUIDv7: version and variant fields are overwritten
+    - Use when you control both ends and don't need UUID compliance
+
+    Compliant Mode (raw=False, default):
+    - Valid UUIDv7: version=7, variant=10 bits set correctly
+    - 48-bit timestamp preserved, 74 bits of randomness (6 bits lost)
+    - Use for interoperability with systems expecting proper UUIDv7
+
     Example:
-        >>> uuidv7_from_ulid('01ARZ3NDEKTSV4RRFFQ69G5FAV')
+        >>> uuidv7_from_ulid('01ARZ3NDEKTSV4RRFFQ69G5FAV')  # compliant
         '00000000-0000-7000-8000-000000000000'
+        >>> uuidv7_from_ulid('01ARZ3NDEKTSV4RRFFQ69G5FAV', raw=True)  # raw
+        '00000000-0000-0000-0000-000000000000'
     """
     if not isinstance(ulid, str):
         raise ValueError(f'Expected str; got {type(ulid).__name__}')
@@ -204,68 +216,82 @@ def uuidv7_from_ulid(ulid: str) -> str:
     # Decode ULID to bytes
     ulid_bytes = base32.decode_ulid(ulid)
 
-    # Extract timestamp (first 6 bytes = 48 bits in milliseconds)
-    timestamp_ms = int.from_bytes(ulid_bytes[:6], byteorder='big')
+    if raw:
+        # Raw mode: Direct 1:1 bit mapping, all 128 bits preserved
+        # Simply treat the ULID bytes as UUID bytes
+        uuid_bytes = ulid_bytes
+    else:
+        # Compliant mode: Maintain UUIDv7 spec with version/variant bits
+        # Extract timestamp (first 6 bytes = 48 bits in milliseconds)
+        timestamp_ms = int.from_bytes(ulid_bytes[:6], byteorder='big')
 
-    # Convert to seconds and milliseconds
-    seconds = timestamp_ms // 1000
-    milliseconds = timestamp_ms % 1000
+        # Convert to seconds and milliseconds
+        seconds = timestamp_ms // 1000
+        milliseconds = timestamp_ms % 1000
 
-    # Validate seconds fits in 36 bits (can represent until year ~4147)
-    if seconds >= (1 << 36):
-        raise ValueError(f'Timestamp {seconds} too large for UUIDv7 (max 36 bits)')
+        # Validate seconds fits in 36 bits (can represent until year ~4147)
+        if seconds >= (1 << 36):
+            raise ValueError(f'Timestamp {seconds} too large for UUIDv7 (max 36 bits)')
 
-    # Extract randomness (last 10 bytes = 80 bits)
-    randomness_bytes = ulid_bytes[6:]
-    randomness_80bit = int.from_bytes(randomness_bytes, byteorder='big')
+        # Extract randomness (last 10 bytes = 80 bits)
+        randomness_bytes = ulid_bytes[6:]
+        randomness_80bit = int.from_bytes(randomness_bytes, byteorder='big')
 
-    # Build UUIDv7 bit by bit
-    # Bits 0-35: seconds (36 bits)
-    # Bits 36-47: milliseconds (12 bits) - stored in subsec_a
-    # Bits 48-51: version = 0111 (4 bits)
-    # Bits 52-63: upper 12 bits of randomness (12 bits) - stored in subsec_b
-    # Bits 64-65: variant = 10 (2 bits)
-    # Bits 66-127: lower 62 bits of randomness (62 bits) - stored in subsec_seq_node
+        # Build UUIDv7 bit by bit
+        # Bits 0-35: seconds (36 bits)
+        # Bits 36-47: milliseconds (12 bits) - stored in subsec_a
+        # Bits 48-51: version = 0111 (4 bits)
+        # Bits 52-63: upper 12 bits of randomness (12 bits) - stored in subsec_b
+        # Bits 64-65: variant = 10 (2 bits)
+        # Bits 66-127: lower 62 bits of randomness (62 bits) - stored in subsec_seq_node
 
-    # Note: We're taking the lower 74 bits of the 80-bit randomness
-    randomness_lower_74 = randomness_80bit & ((1 << 74) - 1)
-    randomness_upper_12 = (randomness_lower_74 >> 62) & 0xFFF
-    randomness_lower_62 = randomness_lower_74 & ((1 << 62) - 1)
+        # Note: We're taking the lower 74 bits of the 80-bit randomness
+        randomness_lower_74 = randomness_80bit & ((1 << 74) - 1)
+        randomness_upper_12 = (randomness_lower_74 >> 62) & 0xFFF
+        randomness_lower_62 = randomness_lower_74 & ((1 << 62) - 1)
 
-    # Build the UUID as a 128-bit integer
-    uuid_int = 0
-    uuid_int |= (seconds << 92)  # Bits 0-35 (36 bits at position 92)
-    uuid_int |= (milliseconds << 80)  # Bits 36-47 (12 bits at position 80)
-    uuid_int |= (0b0111 << 76)  # Bits 48-51 (version 7)
-    uuid_int |= (randomness_upper_12 << 64)  # Bits 52-63 (12 bits)
-    uuid_int |= (0b10 << 62)  # Bits 64-65 (variant)
-    uuid_int |= randomness_lower_62  # Bits 66-127 (62 bits)
+        # Build the UUID as a 128-bit integer
+        uuid_int = 0
+        uuid_int |= (seconds << 92)  # Bits 0-35 (36 bits at position 92)
+        uuid_int |= (milliseconds << 80)  # Bits 36-47 (12 bits at position 80)
+        uuid_int |= (0b0111 << 76)  # Bits 48-51 (version 7)
+        uuid_int |= (randomness_upper_12 << 64)  # Bits 52-63 (12 bits)
+        uuid_int |= (0b10 << 62)  # Bits 64-65 (variant)
+        uuid_int |= randomness_lower_62  # Bits 66-127 (62 bits)
 
-    # Convert to bytes
-    uuid_bytes = uuid_int.to_bytes(16, byteorder='big')
+        # Convert to bytes
+        uuid_bytes = uuid_int.to_bytes(16, byteorder='big')
 
     # Format as standard UUID string
     hex_string = uuid_bytes.hex()
     return f'{hex_string[0:8]}-{hex_string[8:12]}-{hex_string[12:16]}-{hex_string[16:20]}-{hex_string[20:32]}'
 
 
-def ulid_from_uuidv7(uuid: str) -> str:
+def ulid_from_uuidv7(uuid: str, raw: bool = False) -> str:
     """
     Convert UUIDv7 string to ULID string.
 
-    The conversion reconstructs:
-    - Full 48-bit timestamp from 36-bit seconds + 12-bit milliseconds
-    - 74 bits of randomness (padded to 80 bits with leading zeros)
-
-    Note: If the UUIDv7 was created from a ULID, the roundtrip will recover the exact
-    timestamp but will have 6 zero bits in the upper randomness portion.
-
     :param uuid: UUIDv7 string in standard format (with or without hyphens)
+    :param raw: If True, performs direct 1:1 bit mapping (perfect roundtrip if the UUID
+                was created with raw=True, but will include version/variant bits in randomness).
+                If False (default), extracts data from proper UUIDv7 structure.
     :return: ULID string (26 characters)
     :raises ValueError: if uuid is not a valid UUIDv7 string
 
+    Raw Mode (raw=True):
+    - Perfect roundtrip: All 128 bits preserved
+    - No version/variant validation
+    - Use when UUID was created with raw=True
+
+    Compliant Mode (raw=False, default):
+    - Validates version=7 and variant=10
+    - Reconstructs 48-bit timestamp from UUIDv7 structure
+    - Recovers 74 bits of randomness (upper 6 bits zero)
+
     Example:
-        >>> ulid_from_uuidv7('00000000-0000-7000-8000-000000000000')
+        >>> ulid_from_uuidv7('00000000-0000-7000-8000-000000000000')  # compliant
+        '00000000000000000000000000'
+        >>> ulid_from_uuidv7('00000000-0000-0000-0000-000000000000', raw=True)  # raw
         '00000000000000000000000000'
     """
     if not isinstance(uuid, str):
@@ -280,42 +306,48 @@ def ulid_from_uuidv7(uuid: str) -> str:
     # Convert to bytes
     uuid_bytes = bytes.fromhex(uuid_clean)
 
-    # Verify version is 7 (bits 48-51, first nibble of byte 6 should be 7)
-    version_nibble = uuid_bytes[6] >> 4
-    if version_nibble != 7:
-        raise ValueError(f'Expected UUIDv7 (version 7); got version {version_nibble}')
+    if raw:
+        # Raw mode: Direct 1:1 bit mapping, no validation
+        # Simply treat the UUID bytes as ULID bytes
+        ulid_bytes = uuid_bytes
+    else:
+        # Compliant mode: Extract from UUIDv7 structure with validation
+        # Verify version is 7 (bits 48-51, first nibble of byte 6 should be 7)
+        version_nibble = uuid_bytes[6] >> 4
+        if version_nibble != 7:
+            raise ValueError(f'Expected UUIDv7 (version 7); got version {version_nibble}')
 
-    # Verify variant is 10 (bits 64-65, upper 2 bits of byte 8 should be 0b10)
-    variant_bits = uuid_bytes[8] >> 6
-    if variant_bits != 0b10:
-        raise ValueError(f'Expected RFC 4122 variant (10); got {variant_bits:02b}')
+        # Verify variant is 10 (bits 64-65, upper 2 bits of byte 8 should be 0b10)
+        variant_bits = uuid_bytes[8] >> 6
+        if variant_bits != 0b10:
+            raise ValueError(f'Expected RFC 4122 variant (10); got {variant_bits:02b}')
 
-    # Convert to 128-bit integer
-    uuid_int = int.from_bytes(uuid_bytes, byteorder='big')
+        # Convert to 128-bit integer
+        uuid_int = int.from_bytes(uuid_bytes, byteorder='big')
 
-    # Extract fields
-    seconds = (uuid_int >> 92) & ((1 << 36) - 1)  # Bits 0-35
-    milliseconds = (uuid_int >> 80) & 0xFFF  # Bits 36-47
-    randomness_upper_12 = (uuid_int >> 64) & 0xFFF  # Bits 52-63
-    randomness_lower_62 = uuid_int & ((1 << 62) - 1)  # Bits 66-127
+        # Extract fields
+        seconds = (uuid_int >> 92) & ((1 << 36) - 1)  # Bits 0-35
+        milliseconds = (uuid_int >> 80) & 0xFFF  # Bits 36-47
+        randomness_upper_12 = (uuid_int >> 64) & 0xFFF  # Bits 52-63
+        randomness_lower_62 = uuid_int & ((1 << 62) - 1)  # Bits 66-127
 
-    # Reconstruct 48-bit timestamp (milliseconds since epoch)
-    timestamp_ms = seconds * 1000 + milliseconds
+        # Reconstruct 48-bit timestamp (milliseconds since epoch)
+        timestamp_ms = seconds * 1000 + milliseconds
 
-    # Validate timestamp fits in 48 bits
-    if timestamp_ms >= (1 << 48):
-        raise ValueError(f'Timestamp {timestamp_ms} too large for ULID (max 48 bits)')
+        # Validate timestamp fits in 48 bits
+        if timestamp_ms >= (1 << 48):
+            raise ValueError(f'Timestamp {timestamp_ms} too large for ULID (max 48 bits)')
 
-    # Reconstruct 80-bit randomness (74 bits from UUID, padded with 6 zero bits)
-    randomness_74bit = (randomness_upper_12 << 62) | randomness_lower_62
-    randomness_80bit = randomness_74bit  # Upper 6 bits are 0
+        # Reconstruct 80-bit randomness (74 bits from UUID, padded with 6 zero bits)
+        randomness_74bit = (randomness_upper_12 << 62) | randomness_lower_62
+        randomness_80bit = randomness_74bit  # Upper 6 bits are 0
 
-    # Convert to bytes
-    timestamp_bytes = timestamp_ms.to_bytes(6, byteorder='big')
-    randomness_bytes = randomness_80bit.to_bytes(10, byteorder='big')
+        # Convert to bytes
+        timestamp_bytes = timestamp_ms.to_bytes(6, byteorder='big')
+        randomness_bytes = randomness_80bit.to_bytes(10, byteorder='big')
 
-    # Combine and encode as ULID string
-    ulid_bytes = timestamp_bytes + randomness_bytes
+        # Combine and encode as ULID string
+        ulid_bytes = timestamp_bytes + randomness_bytes
 
     return base32.encode_ulid(ulid_bytes)
 

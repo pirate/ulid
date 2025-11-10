@@ -406,3 +406,166 @@ class TestDataIntegrity:
         # Both should be sorted (assuming monotonic time)
         assert ulids == sorted(ulids)
         assert uuids == sorted(uuids)
+
+
+class TestRawMode:
+    """Test raw mode for perfect roundtrip conversion."""
+
+    def test_raw_mode_perfect_roundtrip(self):
+        """Test that raw mode provides perfect roundtrip with zero data loss."""
+        ulid_str = '01BJQM7SC7D5VVTG3J68ABFQ3N'
+
+        # Convert to UUID with raw=True
+        uuid_str = uuidv7.uuidv7_from_ulid(ulid_str, raw=True)
+
+        # Convert back with raw=True
+        ulid_result = uuidv7.ulid_from_uuidv7(uuid_str, raw=True)
+
+        # Should be identical
+        assert ulid_str == ulid_result
+
+    def test_raw_mode_all_bits_preserved(self):
+        """Test that all 128 bits are preserved in raw mode."""
+        from ulid import base32
+
+        ulid_str = '01BJQM7SC7D5VVTG3J68ABFQ3N'
+
+        # Get original bytes
+        ulid_bytes = base32.decode_ulid(ulid_str)
+
+        # Convert via raw mode
+        uuid_str = uuidv7.uuidv7_from_ulid(ulid_str, raw=True)
+        uuid_bytes = bytes.fromhex(uuid_str.replace('-', ''))
+
+        # Bytes should match exactly
+        assert ulid_bytes == uuid_bytes
+
+    def test_raw_mode_no_version_validation(self):
+        """Test that raw mode doesn't validate version/variant bits."""
+        ulid_str = '01BJQM7SC7D5VVTG3J68ABFQ3N'
+
+        # In raw mode, the resulting UUID won't necessarily have version=7
+        uuid_str = uuidv7.uuidv7_from_ulid(ulid_str, raw=True)
+
+        # The version field location might not be '7'
+        # (it will contain whatever bits were in that position of the ULID)
+        # This is expected behavior - raw mode bypasses validation
+
+        # But we can still convert back without error
+        ulid_result = uuidv7.ulid_from_uuidv7(uuid_str, raw=True)
+        assert ulid_result == ulid_str
+
+    def test_raw_mode_multiple_ulids(self):
+        """Test raw mode with multiple randomly generated ULIDs."""
+        for _ in range(10):
+            ulid_obj = new_ulid()
+            ulid_str = str(ulid_obj)
+
+            # Raw roundtrip
+            uuid_str = uuidv7.uuidv7_from_ulid(ulid_str, raw=True)
+            ulid_result = uuidv7.ulid_from_uuidv7(uuid_str, raw=True)
+
+            # Perfect match
+            assert ulid_str == ulid_result
+
+    def test_raw_mode_preserves_randomness(self):
+        """Test that raw mode preserves all randomness bits."""
+        ulid_str = '01BJQM7SC7D5VVTG3J68ABFQ3N'
+
+        # Extract original randomness
+        rand_original = uuidv7._randomness_from_ulid(ulid_str)
+
+        # Roundtrip via raw mode
+        uuid_str = uuidv7.uuidv7_from_ulid(ulid_str, raw=True)
+        ulid_result = uuidv7.ulid_from_uuidv7(uuid_str, raw=True)
+
+        # Extract resulting randomness
+        rand_result = uuidv7._randomness_from_ulid(ulid_result)
+
+        # Should match exactly
+        assert rand_original == rand_result
+
+    def test_compliant_mode_loses_6_bits(self):
+        """Test that compliant mode loses exactly 6 bits of randomness."""
+        ulid_str = '01BJQM7SC7D5VVTG3J68ABFQ3N'
+
+        # Extract original randomness
+        rand_original = uuidv7._randomness_from_ulid(ulid_str)
+        rand_orig_int = int.from_bytes(rand_original, byteorder='big')
+
+        # Roundtrip via compliant mode
+        uuid_str = uuidv7.uuidv7_from_ulid(ulid_str, raw=False)
+        ulid_result = uuidv7.ulid_from_uuidv7(uuid_str, raw=False)
+
+        # Extract resulting randomness
+        rand_result = uuidv7._randomness_from_ulid(ulid_result)
+        rand_result_int = int.from_bytes(rand_result, byteorder='big')
+
+        # Mask off upper 6 bits from original
+        mask_74_bits = (1 << 74) - 1
+        rand_orig_masked = rand_orig_int & mask_74_bits
+
+        # Result should match the masked original
+        assert rand_result_int == rand_orig_masked
+
+        # But not match the full original (unless upper 6 bits were 0)
+        if rand_orig_int >> 74 != 0:
+            assert rand_result_int != rand_orig_int
+
+    def test_raw_vs_compliant_comparison(self):
+        """Compare raw and compliant mode results."""
+        ulid_str = '01BJQM7SC7D5VVTG3J68ABFQ3N'
+
+        # Raw mode
+        uuid_raw = uuidv7.uuidv7_from_ulid(ulid_str, raw=True)
+        ulid_raw = uuidv7.ulid_from_uuidv7(uuid_raw, raw=True)
+
+        # Compliant mode
+        uuid_compliant = uuidv7.uuidv7_from_ulid(ulid_str, raw=False)
+        ulid_compliant = uuidv7.ulid_from_uuidv7(uuid_compliant, raw=False)
+
+        # Raw should match original exactly
+        assert ulid_str == ulid_raw
+
+        # Compliant should match timestamp only
+        assert ulid_str[:10] == ulid_compliant[:10]
+
+        # UUIDs should be different
+        assert uuid_raw != uuid_compliant
+
+    def test_raw_mode_zero_ulid(self):
+        """Test raw mode with all-zeros ULID."""
+        ulid_str = '00000000000000000000000000'
+
+        uuid_str = uuidv7.uuidv7_from_ulid(ulid_str, raw=True)
+        ulid_result = uuidv7.ulid_from_uuidv7(uuid_str, raw=True)
+
+        assert ulid_str == ulid_result
+        # UUID should also be all zeros
+        assert uuid_str == '00000000-0000-0000-0000-000000000000'
+
+    def test_mixing_raw_and_compliant_modes_error(self):
+        """Test that mixing raw and compliant modes gives expected behavior."""
+        ulid_str = '01BJQM7SC7D5VVTG3J68ABFQ3N'
+
+        # Create UUID in compliant mode
+        uuid_compliant = uuidv7.uuidv7_from_ulid(ulid_str, raw=False)
+
+        # Try to decode in raw mode - will work but give wrong result
+        ulid_wrong = uuidv7.ulid_from_uuidv7(uuid_compliant, raw=True)
+
+        # Won't match original because version/variant bits are interpreted as data
+        assert ulid_wrong != ulid_str
+
+        # Create UUID in raw mode
+        uuid_raw = uuidv7.uuidv7_from_ulid(ulid_str, raw=True)
+
+        # Try to decode in compliant mode - will fail validation
+        # (unless the ULID happens to have version=7 bits in the right place)
+        try:
+            ulid_wrong2 = uuidv7.ulid_from_uuidv7(uuid_raw, raw=False)
+            # If it doesn't raise, timestamp portion should still work
+            assert ulid_str[:10] == ulid_wrong2[:10]
+        except ValueError:
+            # Expected if version/variant bits aren't correct
+            pass
