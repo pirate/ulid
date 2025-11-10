@@ -8,6 +8,7 @@
     :license: Apache 2.0, see LICENSE for more details.
 """
 from .api import default, microsecond, monotonic
+from . import uuidv7
 
 create = default.create
 from_bytes = default.from_bytes
@@ -30,6 +31,14 @@ Timestamp = default.Timestamp
 Randomness = default.Randomness
 ULID = default.ULID
 
-__all__ = default.__all__
+# UUIDv7 conversion functions
+uuidv7_from_ulid = uuidv7.uuidv7_from_ulid
+ulid_from_uuidv7 = uuidv7.ulid_from_uuidv7
+
+__all__ = default.__all__ + [
+    'uuidv7',
+    'uuidv7_from_ulid',
+    'ulid_from_uuidv7',
+]
 
 __version__ = '1.1.0'
